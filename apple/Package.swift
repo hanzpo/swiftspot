@@ -25,6 +25,7 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration"),
+                .linkedFramework("UserNotifications"),
                 .linkedLibrary("iconv"),
             ]
         ),

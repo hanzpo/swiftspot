@@ -321,7 +321,18 @@ playback state. If the session drops, it reconnects with the stored credential.
 A connect that cannot reach Spotify (no network, or a timeout) is tried again
 after 2 s, then at doubling waits up to one minute, until the network comes
 back; the song that was playing is picked up then. Other failures, such as a
-rejected sign-in, stop and say why.
+rejected sign-in, stop and say why. A song that was loading when the session
+dropped is not reported as unavailable: the new session loads it.
+
+A connection can also die without the session noticing, for example when a
+VPN comes up or the computer moves to another network: the song's audio
+stops arriving, and so does a song chosen next. When the player has said
+nothing for 5 seconds while a song plays or loads, SwiftSpot takes the
+connection for stalled. The song holds where its audio got to, shown
+loading, the session is ended as if it had dropped, and the replacement
+session loads the same song again from that point, with the same queue.
+This happens at most three times in ten minutes; after that, a song whose
+audio does not arrive is skipped as before.
 
 Since 0.9.0, selecting this computer in the device picker asks
 librespot to transfer playback from the active Connect device. Spotify supplies

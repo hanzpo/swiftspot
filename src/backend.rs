@@ -50,6 +50,15 @@ const HOME_EPISODES_PER_SHOW: u32 = 5;
 pub const PLAYLIST_PAGE_SIZE: u32 = 50;
 const RECONNECT_WINDOW: Duration = Duration::from_secs(600);
 const RECONNECT_LIMIT: usize = 6;
+/// Stalled playback reconnects its session at most this often in
+/// `RECONNECT_WINDOW` (#999). After that the player is left to give up on
+/// the song as librespot does, rather than reconnecting for a network that
+/// is only slow.
+const STALL_RECOVERY_LIMIT: usize = 3;
+/// How long a session ended for stalled playback has to notice it ended. A
+/// session stuck on a request through the dead connection may not notice
+/// at all; then the engine is replaced outright.
+const STALLED_SESSION_GRACE: Duration = Duration::from_secs(5);
 /// Names of people who added songs looked up at once.
 const USER_NAME_LOOKUPS: usize = 4;
 /// The longest wait between tries to reach Spotify again after a connect
@@ -85,6 +94,17 @@ async fn connect_engine_with_deadline<F: std::future::Future>(
 fn session_drops_exhausted(reconnects: &mut Vec<Instant>, now: Instant) -> bool {
     reconnects.retain(|attempt| now.duration_since(*attempt) < RECONNECT_WINDOW);
     reconnects.len() >= RECONNECT_LIMIT
+}
+
+/// Whether stalled playback may reconnect its session now, counting it
+/// when it may.
+fn stall_recovery_allowed(recoveries: &mut Vec<Instant>, now: Instant) -> bool {
+    recoveries.retain(|at| now.duration_since(*at) < RECONNECT_WINDOW);
+    if recoveries.len() >= STALL_RECOVERY_LIMIT {
+        return false;
+    }
+    recoveries.push(now);
+    true
 }
 
 /// Explicit lifecycle state for the local librespot playback engine.
@@ -901,6 +921,13 @@ pub enum Command {
     },
     /// Internal: librespot's session ended on its own.
     Reconnect,
+    /// Internal: the local player went quiet while it played or loaded.
+    PlaybackStalled,
+    /// Internal: the session ended for stalled playback has had time to
+    /// notice; replace `engine` if it is still the one running.
+    StalledSessionCheck {
+        engine: std::sync::Weak<Engine>,
+    },
     /// Internal: try again to connect an engine that failed to reach
     /// Spotify. Only the newest scheduled try (`token`) counts.
     RetryEngine {
@@ -1823,6 +1850,8 @@ struct Worker {
     authorizing_source: Option<ApiSource>,
     pending_authorization: Option<ApiSource>,
     reconnects: Vec<Instant>,
+    /// When stalled playback last reconnected its session (#999).
+    stall_recoveries: Vec<Instant>,
     /// Tries made since a connect failed to reach Spotify, while another
     /// is scheduled.
     engine_retry: Option<u32>,
@@ -1894,6 +1923,7 @@ impl Worker {
             authorizing_source: None,
             pending_authorization: None,
             reconnects: Vec::new(),
+            stall_recoveries: Vec::new(),
             engine_retry: None,
             engine_retry_token: 0,
             resume: None,
@@ -2362,6 +2392,8 @@ impl Worker {
                     self.finish_playback_authorization(attempt)
                 }
                 Command::Reconnect => self.reconnect_engine(),
+                Command::PlaybackStalled => self.on_playback_stalled(),
+                Command::StalledSessionCheck { engine } => self.check_stalled_session(&engine),
                 Command::RetryEngine { token } => self.retry_engine(token),
                 Command::DiscoverReceivers => self.discover_receivers(),
                 Command::ActivateReceiver(receiver) => self.activate_receiver(*receiver),
@@ -3170,6 +3202,9 @@ impl Worker {
                 EngineEvent::SessionEnded => {
                     let _ = commands.send(Command::Reconnect);
                 }
+                EngineEvent::Stalled => {
+                    let _ = commands.send(Command::PlaybackStalled);
+                }
             }
         })
     }
@@ -3284,6 +3319,61 @@ impl Worker {
         );
         // The song plays on from what it has fetched while the new session
         // connects, and the new engine takes its player over.
+        self.take_engine_keeping_player();
+        self.resume_engine();
+    }
+
+    /// The player went quiet while it played or loaded: its audio stopped
+    /// arriving, typically through a connection the network change, sleep
+    /// or VPN left dead while the session still looks alive (#999). The
+    /// session is ended as if it had dropped, so the usual reconnect keeps
+    /// the queue and the player, and the pickup loads the song again where
+    /// it got to. A stall during a reconnect needs nothing here: that
+    /// reconnect's pickup loads it again.
+    fn on_playback_stalled(&mut self) {
+        if !self.signed_in || self.engine_slot.is_connecting() {
+            return;
+        }
+        let Some(engine) = self.engine_slot.running() else {
+            return;
+        };
+        if !engine.stalled() {
+            return;
+        }
+        if !stall_recovery_allowed(&mut self.stall_recoveries, Instant::now()) {
+            log::warn!("local playback stalled again; leaving the song to the player");
+            return;
+        }
+        log::info!(
+            "local playback stalled; reconnecting the session ({} of {STALL_RECOVERY_LIMIT} in ten minutes)",
+            self.stall_recoveries.len()
+        );
+        engine.end_stalled_session();
+        let engine = Arc::downgrade(engine);
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(STALLED_SESSION_GRACE).await;
+            let _ = commands.send(Command::StalledSessionCheck { engine });
+        });
+    }
+
+    /// The session ended for stalled playback still runs `stalled`: its
+    /// Spirc is stuck on a request through the dead connection and never
+    /// noticed. The engine is replaced the way a dropped one is, keeping
+    /// its player, so the stalled song is still picked up.
+    fn check_stalled_session(&mut self, stalled: &std::sync::Weak<Engine>) {
+        if !self.signed_in || self.engine_slot.is_connecting() {
+            return;
+        }
+        let Some(engine) = self.engine_slot.running() else {
+            return;
+        };
+        if !std::sync::Weak::ptr_eq(stalled, &Arc::downgrade(engine)) {
+            return;
+        }
+        log::warn!("the stalled session did not end; replacing it");
+        engine.close_session();
+        self.reconnects.push(Instant::now());
         self.take_engine_keeping_player();
         self.resume_engine();
     }
@@ -3703,9 +3793,10 @@ impl Worker {
         let Some(engine) = self.engine_slot.running() else {
             return;
         };
-        if engine.interrupted().is_some() && !engine.carrying() {
+        if engine.interrupted().is_some() && !engine.carrying() && !engine.reloading() {
             // Playback resumed or another track started. A song the player
-            // carried through the reconnect still needs picking up.
+            // carried through the reconnect still needs picking up, and a
+            // stalled one loading again still needs to start.
             return;
         }
         if attempts >= 3 {
@@ -8035,6 +8126,34 @@ mod authorization_tests {
         );
     }
 
+    /// #999: a stall reported while the session is already reconnecting,
+    /// or with no engine, needs nothing: that reconnect's pickup loads the
+    /// song again. A late check for an engine already replaced does
+    /// nothing either.
+    #[test]
+    fn a_stall_during_a_reconnect_waits_for_its_pickup() {
+        let (runtime, mut worker, events) = worker("stall-reconnect");
+        let _entered = runtime.enter();
+        verify(&mut worker, ApiSource::Shared, "alice");
+        worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
+
+        worker.on_playback_stalled();
+        worker.engine_slot.begin_connect();
+        worker.on_playback_stalled();
+        worker.check_stalled_session(&std::sync::Weak::new());
+        worker.engine_slot.finish_connect();
+        worker.check_stalled_session(&std::sync::Weak::new());
+
+        assert!(worker.stall_recoveries.is_empty());
+        assert!(worker.reconnects.is_empty());
+        assert!(worker.resume.is_some(), "the pickup still stands");
+        assert!(
+            events
+                .try_iter()
+                .all(|event| !matches!(event, Event::Playback(LocalPlayback::Failed(_))))
+        );
+    }
+
     #[test]
     fn a_connect_without_a_network_tries_again_and_keeps_the_song() {
         let (runtime, mut worker, events) = worker("engine-retry");
@@ -8422,6 +8541,28 @@ mod tests {
         assert!(session_drops_exhausted(
             &mut reconnects,
             start + Duration::from_secs(30)
+        ));
+    }
+
+    /// #999: stalled playback reconnects its session three times in ten
+    /// minutes at most, so a network that is only slow is not reconnected
+    /// over and over; the window lets it try again later.
+    #[test]
+    fn stalled_playback_reconnects_three_times_in_ten_minutes() {
+        let start = Instant::now();
+        let mut recoveries = Vec::new();
+        for _ in 0..STALL_RECOVERY_LIMIT {
+            assert!(stall_recovery_allowed(&mut recoveries, start));
+        }
+        assert!(!stall_recovery_allowed(&mut recoveries, start));
+        assert_eq!(
+            recoveries.len(),
+            STALL_RECOVERY_LIMIT,
+            "a refusal is not counted"
+        );
+        assert!(stall_recovery_allowed(
+            &mut recoveries,
+            start + RECONNECT_WINDOW
         ));
     }
 

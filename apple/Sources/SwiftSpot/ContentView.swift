@@ -186,29 +186,25 @@ struct Sidebar: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        List(selection: Binding(
-            get: { model.root },
-            set: { if let route = $0 { model.root = route } })
-        ) {
-            SidebarLabel("Search", "magnifyingglass").tag(Route.search)
-            SidebarLabel("Home", "house").tag(Route.home)
+        List {
+            SidebarLabel("Search", "magnifyingglass", route: .search)
+            SidebarLabel("Home", "house", route: .home)
             Section("Library") {
-                SidebarLabel("Recently Added", "clock").tag(Route.recentlyAdded)
-                SidebarLabel("Artists", "music.microphone").tag(Route.artists)
-                SidebarLabel("Albums", "square.stack").tag(Route.albums)
+                SidebarLabel("Recently Added", "clock", route: .recentlyAdded)
+                SidebarLabel("Artists", "music.microphone", route: .artists)
+                SidebarLabel("Albums", "square.stack", route: .albums)
                 // Liked Songs is Music's Songs: what this account keeps.
-                SidebarLabel("Songs", "music.note")
-                    .tag(Route.liked)
+                SidebarLabel("Songs", "music.note", route: .liked)
                     .dropDestination(for: String.self) { uris, _ in
                         model.send("library.set", ["uris": uris.map(songURI), "saved": true], done: "Added to Liked Songs")
                         return true
                     }
-                SidebarLabel("Podcasts", "dot.radiowaves.left.and.right").tag(Route.podcasts)
-                SidebarLabel("Episodes", "bookmark").tag(Route.episodes)
-                SidebarLabel("Top Songs", "chart.line.uptrend.xyaxis").tag(Route.topSongs)
+                SidebarLabel("Podcasts", "dot.radiowaves.left.and.right", route: .podcasts)
+                SidebarLabel("Episodes", "bookmark", route: .episodes)
+                SidebarLabel("Top Songs", "chart.line.uptrend.xyaxis", route: .topSongs)
             }
             Section {
-                SidebarLabel("All Playlists", "square.grid.3x3").tag(Route.allPlaylists)
+                SidebarLabel("All Playlists", "square.grid.3x3", route: .allPlaylists)
                 ForEach(model.sidebarRows) { row in
                     SidebarRowView(row: row)
                 }
@@ -245,9 +241,8 @@ struct SidebarRowView: View {
                 SidebarLabel(row.name, "folder")
             }
         } else if let playlist = row.playlist {
-            SidebarLabel(playlist.name, "music.note.list")
+            SidebarLabel(playlist.name, "music.note.list", route: .playlist(playlist.id))
                 .lineLimit(1)
-                .tag(Route.playlist(playlist.id))
                 .contextMenu { PlaylistMenu(playlist: playlist) }
                 .dropDestination(for: String.self) { uris, _ in
                     guard playlist.editable == true else { return false }
@@ -422,20 +417,44 @@ func songURI(_ payload: String) -> String {
 
 /// A sidebar row as Music draws it: the symbol in the accent colour.
 struct SidebarLabel: View {
+    @Environment(AppModel.self) private var model
     var title: String
     var symbol: String
+    var route: Route?
 
-    init(_ title: String, _ symbol: String) {
+    init(_ title: String, _ symbol: String, route: Route? = nil) {
         self.title = title
         self.symbol = symbol
+        self.route = route
     }
 
+    private var selected: Bool { route != nil && model.root == route }
+
     var body: some View {
+        if let route {
+            label
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture { model.root = route }
+                .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                .listRowBackground(selected ? selection : nil)
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
         Label {
-            Text(title)
+            Text(title).fontWeight(selected ? .semibold : nil)
         } icon: {
             Image(systemName: symbol).foregroundStyle(.tint)
         }
+    }
+
+    private var selection: some View {
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+            .fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor))
+            .padding(.horizontal, 10)
     }
 }
 

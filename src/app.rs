@@ -115,6 +115,35 @@ struct PendingRemoteVolume {
     mismatches: u8,
 }
 
+/// A volume set here that the device then reported. A speaker may report
+/// its level one step from what was set: a Sonos turned to 1% reports 0%
+/// a moment later while it still plays. A report that close keeps the
+/// chosen volume on screen, so the slider does not slip and the icon does
+/// not read muted.
+struct SettledRemoteVolume {
+    percent: u8,
+    device_id: Option<String>,
+}
+
+impl SettledRemoteVolume {
+    /// The chosen volume, while `device` reports one this close to it.
+    fn shown_for(&self, device: Option<&Device>) -> Option<u8> {
+        let device = device.filter(|device| device.id == self.device_id)?;
+        let reported = device.volume_percent?;
+        (reported.abs_diff(self.percent) <= 1).then_some(self.percent)
+    }
+
+    /// Whether `device` reports another device or a volume set elsewhere.
+    fn contradicted_by(&self, device: Option<&Device>) -> bool {
+        device.is_some_and(|device| {
+            device.id != self.device_id
+                || device
+                    .volume_percent
+                    .is_some_and(|reported| reported.abs_diff(self.percent) > 1)
+        })
+    }
+}
+
 /// A context shown as playing before Spotify confirms it.
 struct AssumedContext {
     uri: String,
@@ -539,6 +568,7 @@ pub struct App {
     sign_in_request: Option<u64>,
     pending_remote_position: Option<(u32, Instant)>,
     pending_remote_volume: Option<PendingRemoteVolume>,
+    settled_remote_volume: Option<SettledRemoteVolume>,
     remote_volume_request: u64,
     /// A local volume set here that the engine has not echoed back yet. It
     /// reports `VolumeChanged` asynchronously while position snapshots land
@@ -908,6 +938,7 @@ impl App {
             sign_in_request: None,
             pending_remote_position: None,
             pending_remote_volume: None,
+            settled_remote_volume: None,
             remote_volume_request: 0,
             pending_local_volume: None,
             pending_local_position: None,
@@ -1479,8 +1510,11 @@ impl App {
             {
                 pending.percent
             }
-            _ => device
-                .and_then(|device| device.volume_percent)
+            _ => self
+                .settled_remote_volume
+                .as_ref()
+                .and_then(|settled| settled.shown_for(device))
+                .or_else(|| device.and_then(|device| device.volume_percent))
                 .unwrap_or(50),
         };
         let (artists, album_name, album_id, show_id, is_episode) = match item {
@@ -5936,6 +5970,7 @@ impl App {
                         self.pending_remote_position = None;
                         if matches!(action, RemoteAction::Volume { .. }) {
                             self.pending_remote_volume = None;
+                            self.settled_remote_volume = None;
                         }
                         if action == RemoteAction::Repeat {
                             self.repeat_hold = None;
@@ -7225,6 +7260,7 @@ impl App {
             Target::Remote(_) if !settle || !self.can_set_volume() => {}
             Target::Remote(device_id) => {
                 self.remote_volume_request += 1;
+                self.settled_remote_volume = None;
                 self.pending_remote_volume = Some(PendingRemoteVolume {
                     percent,
                     device_id: device_id.clone(),
@@ -7248,6 +7284,11 @@ impl App {
     }
 
     fn reconcile_remote_volume(&mut self, seq: u64, state: Option<&PlaybackState>) {
+        if self.settled_remote_volume.as_ref().is_some_and(|settled| {
+            settled.contradicted_by(state.and_then(|state| state.device.as_ref()))
+        }) {
+            self.settled_remote_volume = None;
+        }
         let Some(pending) = &mut self.pending_remote_volume else {
             return;
         };
@@ -7269,7 +7310,14 @@ impl App {
         let Some(reported) = device.and_then(|device| device.volume_percent) else {
             return;
         };
-        if reported == pending.percent || pending.mismatches > 0 {
+        if reported.abs_diff(pending.percent) <= 1 {
+            // Confirmed, give or take the device's own rounding.
+            self.settled_remote_volume = Some(SettledRemoteVolume {
+                percent: pending.percent,
+                device_id: pending.device_id.clone(),
+            });
+            self.pending_remote_volume = None;
+        } else if pending.mismatches > 0 {
             self.pending_remote_volume = None;
         } else {
             // Even the first poll after a successful write can lag. Check
@@ -7412,6 +7460,13 @@ impl App {
     }
 
     fn transfer(&mut self, device_id: String) {
+        if self
+            .settled_remote_volume
+            .as_ref()
+            .is_some_and(|settled| settled.device_id.as_deref() != Some(device_id.as_str()))
+        {
+            self.settled_remote_volume = None;
+        }
         if self
             .pending_remote_volume
             .as_ref()
@@ -12044,6 +12099,60 @@ mod tests {
             app.current_track_uri().as_deref(),
             Some("spotify:track:honey")
         );
+    }
+
+    /// A Sonos turned to 1% reports 0% a moment later while it still plays.
+    /// A report one step off confirms the chosen level, which stays shown so
+    /// the slider does not slip and the icon does not read muted, until the
+    /// speaker reports a level set elsewhere or another device plays.
+    #[test]
+    fn remote_volume_stays_where_it_was_set_when_the_speaker_reports_a_step_off() {
+        let mut app = headless_app();
+        let report = |id: &str, percent: u8| PlaybackState {
+            device: Some(Device {
+                id: Some(id.into()),
+                volume_percent: Some(percent),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let pending = |percent: u8| PendingRemoteVolume {
+            percent,
+            device_id: Some("sonos".into()),
+            request: 1,
+            after_poll: Some(0),
+            mismatches: 0,
+        };
+        let shown = |app: &App, state: &PlaybackState| {
+            app.settled_remote_volume
+                .as_ref()
+                .and_then(|settled| settled.shown_for(state.device.as_ref()))
+        };
+
+        app.pending_remote_volume = Some(pending(1));
+        app.reconcile_remote_volume(1, Some(&report("sonos", 0)));
+        assert!(app.pending_remote_volume.is_none(), "one step off confirms");
+        assert_eq!(shown(&app, &report("sonos", 0)), Some(1));
+
+        app.reconcile_remote_volume(2, Some(&report("sonos", 0)));
+        assert_eq!(shown(&app, &report("sonos", 0)), Some(1), "it stays");
+
+        app.reconcile_remote_volume(3, Some(&report("sonos", 30)));
+        assert!(app.settled_remote_volume.is_none(), "a level set elsewhere");
+
+        app.pending_remote_volume = Some(pending(1));
+        app.reconcile_remote_volume(4, Some(&report("sonos", 0)));
+        app.reconcile_remote_volume(5, Some(&report("kitchen", 0)));
+        assert!(app.settled_remote_volume.is_none(), "another device plays");
+
+        app.pending_remote_volume = Some(pending(40));
+        app.reconcile_remote_volume(6, Some(&report("sonos", 20)));
+        assert!(
+            app.pending_remote_volume.is_some(),
+            "a far report is checked again"
+        );
+        assert!(app.settled_remote_volume.is_none());
+        app.backend.shutdown();
     }
 
     fn loaded_queue(current: &str, next: &[&str]) -> Loadable<Queue> {

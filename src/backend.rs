@@ -1133,6 +1133,11 @@ pub enum Event {
         id: String,
         name: Option<String>,
     },
+    /// The lookup of a user id got no answer, as when Spotify rate limits
+    /// it. Unlike a profile without a name, it is worth asking again.
+    UserNameFailed {
+        id: String,
+    },
     /// Saved shows that Spotify's metadata marks as audiobooks. librespot
     /// cannot play them, so the Podcasts shelf leaves them out.
     AudiobookShows(Vec<String>),
@@ -4433,14 +4438,17 @@ impl Worker {
                     let engine = engine.clone();
                     running.spawn(async move {
                         let name = session_reads::user_display_name(engine.session(), &id).await;
-                        (id, name)
+                        match name {
+                            Ok(name) => Event::UserName { id, name },
+                            Err(_) => Event::UserNameFailed { id },
+                        }
                     });
                 }
                 let Some(done) = running.join_next().await else {
                     break;
                 };
-                if let Ok((id, name)) = done {
-                    let _ = events.send(Event::UserName { id, name });
+                if let Ok(event) = done {
+                    let _ = events.send(event);
                     waker.wake();
                 }
             }

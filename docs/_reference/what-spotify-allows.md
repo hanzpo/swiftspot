@@ -68,7 +68,10 @@ clients. SwiftSpot uses its session for:
   session once per sign-in to fill its row. Without local playback those
   rows stay blank.
 - **Lyrics** when Spotify has them.
-- **Display names** for the user IDs attached to songs in a playlist.
+- **Display names** for the user IDs attached to songs in a playlist. A
+  lookup Spotify does not answer, such as one it rate limits, is asked again
+  after one minute, then two, four and eight, five asks in all; the ID shows
+  until a name arrives.
 - **Profiles:** a person's name, picture, follower count and the public
   playlists on their profile, for the page a playlist's owner opens.
 - **Precise EP types** for releases that the Web API groups with singles.

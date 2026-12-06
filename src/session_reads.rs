@@ -79,7 +79,7 @@ pub async fn playlist(session: &Session, id: &str) -> Result<Playlist, Failure> 
     // lists and as the id for anyone else's, until the app finds the name
     // where the Web API gave it: the account's own, or the library list.
     if let Some(owner) = playlist.owner.id.clone().filter(|owner| owner != "spotify") {
-        playlist.owner.display_name = user_display_name(session, &owner).await;
+        playlist.owner.display_name = user_display_name(session, &owner).await.ok().flatten();
     }
     Ok(playlist)
 }
@@ -385,17 +385,18 @@ fn audiobooks_in(response: &BatchedExtensionResponse) -> Vec<String> {
 }
 
 /// The display name behind a user id, from the profile view Spotify's
-/// clients read; `None` when nothing answers.
-pub async fn user_display_name(session: &Session, user_id: &str) -> Option<String> {
+/// clients read: `Ok(None)` for a profile without a name, an error when
+/// nothing answers.
+pub async fn user_display_name(session: &Session, user_id: &str) -> anyhow::Result<Option<String>> {
     let bytes = session
         .spclient()
         .get_user_profile(user_id, Some(0), Some(0))
-        .await
-        .ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    json.get("name")
+        .await?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(json
+        .get("name")
         .and_then(|value| value.as_str())
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 /// Removes the given rows of a playlist, each by its position and the

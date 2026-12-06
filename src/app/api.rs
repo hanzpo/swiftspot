@@ -1870,7 +1870,7 @@ impl App {
                 crate::backend::AuthStatus::Connected { username } => Some(username.as_str()),
                 _ => None,
             })?;
-        Some(format!("spotify:user:{account}:collection"))
+        Some(crate::link::liked_songs_uri(account))
     }
 
     fn api_liked(&self) -> Value {

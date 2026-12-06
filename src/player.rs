@@ -184,6 +184,10 @@ pub struct LocalState {
     /// track's `playback` still reads `Playing` so its controls stay visible
     /// through the swap.
     pub loading: bool,
+    /// The song the engine is loading, which `track` names only once it
+    /// starts. A song chosen here stays shown while it loads, however long
+    /// Spotify keeps it waiting.
+    pub loading_uri: Option<String>,
     /// A newly loaded track, including another play of the same URI.
     pub track_sequence: u64,
     /// Another play of the same track started, and its start position has
@@ -893,6 +897,7 @@ fn session_ended(state: &mut LocalState, shut_down: bool) {
     if shut_down || !matches!(state.playback, Playback::Playing | Playback::Paused) {
         state.playback = Playback::Stopped;
         state.loading = false;
+        state.loading_uri = None;
         state.position_at = None;
     }
 }
@@ -1177,17 +1182,23 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
         PlayerEvent::Stopped { .. } => {
             let mut changed = set(&mut state.playback, Playback::Stopped);
             changed |= set(&mut state.loading, false);
+            changed |= set(&mut state.loading_uri, None);
             changed |= set(&mut state.position_ms, 0);
             changed |= set(&mut state.position_at, None);
             changed
         }
-        PlayerEvent::Loading { position_ms, .. } => {
+        PlayerEvent::Loading {
+            track_id,
+            position_ms,
+            ..
+        } => {
             let mut changed = if state.playback == Playback::Stopped {
                 set(&mut state.playback, Playback::Loading)
             } else {
                 false
             };
             changed |= set(&mut state.loading, true);
+            changed |= set(&mut state.loading_uri, Some(track_id.to_uri()));
             changed |= set(&mut state.position_ms, position_ms);
             changed |= set(&mut state.position_at, None);
             changed |= set(&mut state.error, None);
@@ -1198,12 +1209,14 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
             set(&mut state.position_ms, position_ms);
             state.position_at = Some(Instant::now());
             state.loading = false;
+            state.loading_uri = None;
             start_replay(state);
             true
         }
         PlayerEvent::Paused { position_ms, .. } => {
             let mut changed = set(&mut state.playback, Playback::Paused);
             changed |= set(&mut state.loading, false);
+            changed |= set(&mut state.loading_uri, None);
             changed |= set(&mut state.position_ms, position_ms);
             changed |= set(&mut state.position_at, None);
             changed | start_replay(state)
@@ -1248,6 +1261,7 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
                 )),
             );
             changed |= set(&mut state.loading, false);
+            changed |= set(&mut state.loading_uri, None);
             changed
         }
         PlayerEvent::AudioKeyUnavailable { .. } => {
@@ -1256,6 +1270,7 @@ fn apply_event(state: &mut LocalState, event: PlayerEvent) -> bool {
                 Some("Spotify refused the audio key. Try again later".into()),
             );
             changed |= set(&mut state.loading, false);
+            changed |= set(&mut state.loading_uri, None);
             changed
         }
         PlayerEvent::VolumeChanged { volume } => set(&mut state.volume, volume),
@@ -1787,6 +1802,21 @@ mod tests {
         SpotifyUri::from_uri("spotify:track:14XWXWv5FoCbFzLksawpEe").unwrap()
     }
 
+    fn other() -> SpotifyUri {
+        SpotifyUri::from_uri("spotify:track:2L9M3x9RTHoJ313ajYr0dg").unwrap()
+    }
+
+    fn playing_at(position_ms: u32) -> LocalState {
+        LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track: Some(local_track(&interlude())),
+            position_ms,
+            position_at: Some(Instant::now()),
+            ..LocalState::default()
+        }
+    }
+
     fn interlude() -> AudioItem {
         AudioItem {
             track_id: uri(),
@@ -2153,6 +2183,48 @@ mod tests {
             state.error.as_deref(),
             Some("Spotify refused the audio key. Try again later")
         );
+    }
+
+    /// The song a load is for is known from its start, while the
+    /// state still names the song before it, and only until it ends one
+    /// way or the other.
+    #[test]
+    fn a_load_names_its_song_until_it_plays_or_fails() {
+        let mut state = playing_at(120_000);
+        let loading = PlayerEvent::Loading {
+            play_request_id: 2,
+            track_id: other(),
+            position_ms: 0,
+        };
+
+        assert!(apply_event(&mut state, loading.clone()));
+        assert_eq!(state.loading_uri, Some(other().to_uri()));
+        assert_eq!(
+            state.track.as_ref().map(|track| track.uri.clone()),
+            Some(uri().to_uri()),
+            "the song before it is still the one that played"
+        );
+
+        apply_event(
+            &mut state,
+            PlayerEvent::Playing {
+                play_request_id: 2,
+                track_id: other(),
+                position_ms: 0,
+            },
+        );
+        assert_eq!(state.loading_uri, None);
+
+        apply_event(&mut state, loading);
+        apply_event(
+            &mut state,
+            PlayerEvent::AudioKeyUnavailable {
+                play_request_id: 2,
+                track_id: other(),
+            },
+        );
+        assert_eq!(state.loading_uri, None);
+        assert!(!state.loading);
     }
 
     #[test]

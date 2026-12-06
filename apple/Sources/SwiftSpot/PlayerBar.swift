@@ -6,17 +6,27 @@ struct PlayerBar: View {
     @Environment(AppModel.self) private var model
     /// Each button at the bar's end is this wide, so they sit evenly.
     static let icon: CGFloat = 20
+    /// Below these widths the bar gives the song more room: the volume
+    /// slider goes first, then Shuffle and Repeat, then the heart. All stay
+    /// in the Controls menu.
+    static let slider: CGFloat = 820
+    static let roomy: CGFloat = 700
+    static let wide: CGFloat = 600
+
+    @State private var width: CGFloat = .infinity
 
     var body: some View {
         @Bindable var model = model
         let player = model.player
         HStack(spacing: 16) {
             HStack(spacing: 12) {
-                Button(action: model.toggleShuffle) {
-                    Image(systemName: "shuffle")
-                        .foregroundStyle(player.shuffle == true ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                if width >= Self.roomy {
+                    Button(action: model.toggleShuffle) {
+                        Image(systemName: "shuffle")
+                            .foregroundStyle(player.shuffle == true ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                    }
+                    .help("Shuffle")
                 }
-                .help("Shuffle")
                 Button(action: model.previous) { Image(systemName: "backward.fill").font(.title3) }
                     .help("Previous")
                 Button(action: model.toggle) {
@@ -33,12 +43,14 @@ struct PlayerBar: View {
                 .help(player.playing == true ? "Pause" : "Play")
                 Button(action: model.next) { Image(systemName: "forward.fill").font(.title3) }
                     .help("Next")
-                Button(action: model.cycleRepeat) {
-                    Image(systemName: player.repeat == "track" ? "repeat.1" : "repeat")
-                        .foregroundStyle(player.repeat == "off" || player.repeat == nil
-                            ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                if width >= Self.roomy {
+                    Button(action: model.cycleRepeat) {
+                        Image(systemName: player.repeat == "track" ? "repeat.1" : "repeat")
+                            .foregroundStyle(player.repeat == "off" || player.repeat == nil
+                                ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                    }
+                    .help("Repeat")
                 }
-                .help("Repeat")
             }
             .buttonStyle(.plain)
             .disabled(!player.hasSong)
@@ -47,7 +59,7 @@ struct PlayerBar: View {
                 .frame(maxWidth: .infinity)
 
             HStack(spacing: 12) {
-                if player.hasSong, player.isEpisode != true {
+                if player.hasSong, player.isEpisode != true, width >= Self.wide {
                     Button {
                         if let uri = player.uri { model.toggleSaved(uri) }
                     } label: {
@@ -78,17 +90,22 @@ struct PlayerBar: View {
                 .help(player.device.map { "Playing on \($0)" } ?? "Play On")
                 .popover(isPresented: $model.showDevices, arrowEdge: .top) { DevicesView() }
                 // The slider gives way first when the window is narrow.
-                ViewThatFits(in: .horizontal) {
-                    Volume(slider: true)
-                    Volume(slider: false)
+                if width >= Self.slider {
+                    ViewThatFits(in: .horizontal) {
+                        Volume(slider: true)
+                        Volume(slider: false)
+                    }
+                    .frame(minWidth: 22)
+                } else {
+                    Volume(slider: false).frame(minWidth: 22)
                 }
-                .frame(minWidth: 22)
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 22)
         .frame(height: 60)
         .frame(maxWidth: 1000)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .glassEffect(.regular.interactive(), in: .capsule)
     }
 }

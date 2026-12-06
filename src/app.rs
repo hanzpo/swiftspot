@@ -3043,6 +3043,7 @@ impl App {
                 }
                 MediaCommand::Raise => Some(Action::ShowWindow),
                 MediaCommand::Quit => Some(Action::Quit),
+                _ => None,
             };
             if let Some(action) = action {
                 self.actions.push(action);

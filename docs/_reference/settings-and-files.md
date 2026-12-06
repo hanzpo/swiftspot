@@ -35,6 +35,10 @@ stand for these two folders.
 The artwork cache is kept under 256 MB: at launch, once it holds more, the
 covers used least recently go until it holds 192 MB.
 
+The log is kept under 10 MiB: when it is full, it moves to `swiftspot.1.log`
+and a new `swiftspot.log` starts. The log of the run before is kept as
+`swiftspot.previous.log`.
+
 Clearing caches never signs you out. Sign-out from Settings covers the shared
 and personal Web API grants and the independent playback credential.
 

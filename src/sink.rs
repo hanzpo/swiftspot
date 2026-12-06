@@ -121,7 +121,19 @@ pub struct AudioControl {
     waiting_for_track: AtomicBool,
     reset_output: AtomicBool,
     reset_processing: AtomicBool,
+    /// The player thread waits on the output (opening it, or for room in
+    /// its queue) rather than on audio from the network.
+    output_busy: AtomicBool,
     buffer_ms: u32,
+}
+
+/// Marks the output busy until dropped.
+struct OutputBusy<'a>(&'a AtomicBool);
+
+impl Drop for OutputBusy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -137,6 +149,7 @@ impl AudioControl {
             waiting_for_track: AtomicBool::new(false),
             reset_output: AtomicBool::new(false),
             reset_processing: AtomicBool::new(false),
+            output_busy: AtomicBool::new(false),
             buffer_ms: buffer_ms.clamp(*BUFFER_MS_RANGE.start(), *BUFFER_MS_RANGE.end()),
         })
     }
@@ -192,6 +205,18 @@ impl AudioControl {
     /// Opens the write gate once librespot has left the old decoder behind.
     pub fn track_changed(&self) {
         self.waiting_for_track.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether the player thread is waiting on the output right now. A slow
+    /// Bluetooth device opening, or an output that stopped taking sound,
+    /// keeps the player quiet without the network being at fault.
+    pub fn output_busy(&self) -> bool {
+        self.output_busy.load(Ordering::SeqCst)
+    }
+
+    fn busy(&self) -> OutputBusy<'_> {
+        self.output_busy.store(true, Ordering::SeqCst);
+        OutputBusy(&self.output_busy)
     }
 
     /// Releases the gate if the requested replacement stopped instead.
@@ -696,6 +721,8 @@ impl RodioSink {
 
     /// Opens the output if it is not open, and has it ask for sound.
     fn open_if_needed(&mut self) -> Result<(), OpenError> {
+        let control = Arc::clone(&self.control);
+        let _busy = control.busy();
         match &mut self.output {
             Some(output) => {
                 if output.run(&self.control)? {
@@ -842,6 +869,8 @@ impl Sink for RodioSink {
         let refill = u64::from(output.sample_rate) * REFILL.as_millis() as u64 / 1_000;
         let mut stall = Stall::new(output.queued.consumed(), Instant::now());
         let mut stalled = false;
+        let control = Arc::clone(&self.control);
+        let busy = control.busy();
         while output.sink.len() > QUEUE_LIMIT {
             if output.failed() {
                 // Headphones that connect, a new default output or a device
@@ -869,6 +898,7 @@ impl Sink for RodioSink {
             }
             output.queued.wait_for_room(refill);
         }
+        drop(busy);
         if stalled {
             // A stream can stop asking for sound without reporting an error,
             // and then nothing would ever make room. Start it over.

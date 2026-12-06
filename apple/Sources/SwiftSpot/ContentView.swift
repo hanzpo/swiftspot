@@ -232,13 +232,19 @@ struct Sidebar: View {
 struct SidebarRowView: View {
     @Environment(AppModel.self) private var model
     var row: SidebarRow
+    @State private var open = false
 
     var body: some View {
         if row.kind == "folder" {
-            DisclosureGroup {
+            // The sidebar list has no selection of its own, so the folder
+            // opens from its own state: by the chevron or anywhere on its row.
+            DisclosureGroup(isExpanded: $open) {
                 ForEach(row.children ?? []) { child in SidebarRowView(row: child) }
             } label: {
                 SidebarLabel(row.name, "folder")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { withAnimation { open.toggle() } }
             }
         } else if let playlist = row.playlist {
             SidebarLabel(playlist.name, "music.note.list", route: .playlist(playlist.id))

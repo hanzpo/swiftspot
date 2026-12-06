@@ -60,7 +60,8 @@ pub struct Invite {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
     Changed(Jam),
-    Ended,
+    /// The Jam ended for this account, naming it when the update did.
+    Ended(Option<String>),
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -121,13 +122,27 @@ pub fn parse(value: &Value) -> Option<Jam> {
 /// nothing this app shows.
 pub fn update(json: &str) -> Option<Update> {
     let value: Value = serde_json::from_str(json).ok()?;
+    let id = || text(&value["session"], "session_id");
     match value["reason"].as_str() {
-        Some("SESSION_DELETED" | "YOU_LEFT" | "YOU_WERE_KICKED") => Some(Update::Ended),
+        Some(
+            "SESSION_DELETED"
+            | "YOU_LEFT"
+            | "YOU_WERE_KICKED"
+            | "YOU_WERE_REMOVED_UNSUPPORTED_CONTENT",
+        ) => Some(Update::Ended(id())),
         _ => value.get("session").map(|session| match parse(session) {
             Some(jam) => Update::Changed(jam),
-            None => Update::Ended,
+            None => Update::Ended(id()),
         }),
     }
+}
+
+/// Whether a pushed `update` tells a story already past: updates can arrive
+/// out of order, so an older one about the `held` Jam, or any about the Jam
+/// that last `ended`, is dropped.
+pub fn is_stale(update: &Jam, held: Option<&Jam>, ended: Option<&str>) -> bool {
+    ended == Some(update.id.as_str())
+        || held.is_some_and(|held| held.id == update.id && update.timestamp < held.timestamp)
 }
 
 fn is_token(text: &str) -> bool {
@@ -477,16 +492,50 @@ mod tests {
         let changed =
             serde_json::json!({"reason": "USER_JOINED", "session": session()}).to_string();
         assert!(matches!(update(&changed), Some(Update::Changed(jam)) if jam.members.len() == 2));
-        for reason in ["SESSION_DELETED", "YOU_LEFT", "YOU_WERE_KICKED"] {
+        for reason in [
+            "SESSION_DELETED",
+            "YOU_LEFT",
+            "YOU_WERE_KICKED",
+            "YOU_WERE_REMOVED_UNSUPPORTED_CONTENT",
+        ] {
             let ended = serde_json::json!({"reason": reason, "session": session()}).to_string();
-            assert_eq!(update(&ended), Some(Update::Ended), "{reason}");
+            assert_eq!(
+                update(&ended),
+                Some(Update::Ended(Some(
+                    "9010cbf062c0087df476840f44802ba9".into()
+                ))),
+                "{reason}"
+            );
         }
+        let mut inactive = session();
+        inactive["active"] = Value::Bool(false);
+        let ended = serde_json::json!({"reason": "USER_LEFT", "session": inactive}).to_string();
+        assert!(matches!(update(&ended), Some(Update::Ended(Some(_)))));
         let unknown =
             serde_json::json!({"reason": "SESSION_MEMBER_PAUSE_CHANGED", "session": session()})
                 .to_string();
         assert!(matches!(update(&unknown), Some(Update::Changed(_))));
         assert_eq!(update(r#"{"reason":"WIFI_BROADCAST_CHANGED"}"#), None);
         assert_eq!(update("not json"), None);
+    }
+
+    #[test]
+    fn late_updates_never_undo_a_newer_story() {
+        let held = parse(&session()).unwrap();
+        let mut older = held.clone();
+        older.timestamp -= 1;
+        let mut newer = held.clone();
+        newer.timestamp += 1;
+        assert!(is_stale(&older, Some(&held), None));
+        assert!(!is_stale(&newer, Some(&held), None));
+        assert!(!is_stale(&newer, None, None));
+        assert!(
+            is_stale(&newer, None, Some(held.id.as_str())),
+            "a Jam that ended stays ended"
+        );
+        let mut other = newer.clone();
+        other.id = "another".into();
+        assert!(!is_stale(&other, None, Some(held.id.as_str())));
     }
 
     #[test]

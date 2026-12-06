@@ -1804,6 +1804,9 @@ struct Worker {
     profiles_waiting: BTreeSet<String>,
     /// The account's Jam as last read or pushed.
     jam: Option<crate::jam::Jam>,
+    /// The Jam that last ended here: a late update about it must not bring
+    /// it back.
+    jam_ended: Option<String>,
     /// Counts engine sessions watched for Jam updates; answers from an
     /// older one are dropped.
     jam_watch: u64,
@@ -1877,6 +1880,7 @@ impl Worker {
             radio_waiting: BTreeMap::new(),
             profiles_waiting: BTreeSet::new(),
             jam: None,
+            jam_ended: None,
             jam_watch: 0,
             search_tasks: Vec::new(),
             signed_in: false,
@@ -4139,16 +4143,18 @@ impl Worker {
 
     fn jam_done(&mut self, outcome: JamOutcome) {
         match outcome {
-            JamOutcome::Session(jam) => self.set_jam(jam),
-            JamOutcome::Pushed(crate::jam::Update::Ended) => self.set_jam(None),
+            JamOutcome::Session(jam) => {
+                if jam.is_some() {
+                    self.jam_ended = None;
+                }
+                self.set_jam(jam);
+            }
+            JamOutcome::Pushed(crate::jam::Update::Ended(id)) => {
+                self.jam_ended = id.or_else(|| self.jam.as_ref().map(|jam| jam.id.clone()));
+                self.set_jam(None);
+            }
             JamOutcome::Pushed(crate::jam::Update::Changed(jam)) => {
-                // Updates can arrive out of order; an older one about the
-                // same Jam tells a story that is already past.
-                let stale = self
-                    .jam
-                    .as_ref()
-                    .is_some_and(|held| held.id == jam.id && jam.timestamp < held.timestamp);
-                if !stale {
+                if !crate::jam::is_stale(&jam, self.jam.as_ref(), self.jam_ended.as_deref()) {
                     self.set_jam(Some(jam));
                 }
             }

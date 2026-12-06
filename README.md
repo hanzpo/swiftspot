@@ -13,10 +13,8 @@ Instead of using Electron and wasting about a gigabyte of RAM to render UI, this
 | CPU time per minute, playing | 1.44 s | 2.74 s |
 | Download size | 21 MB | 422 MB |
 
-Measured on an M5 MacBook, both apps signed in with their windows open. Spotifast is included in [the full results](docs/benchmarks.md).
-
 ![SwiftSpot's Home](screenshots/home.png)
 
 Additional features
-- Karaoke mode - A local model removes vocals from a song in real time so you can sing along with the lyrics page
+- Karaoke mode - A local model removes vocals from a song in real time so you can sing along on the lyrics page
 - Liquid glass/other Apple-style UI elements

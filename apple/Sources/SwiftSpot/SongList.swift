@@ -64,15 +64,17 @@ struct SongList: View {
 
     @State private var selection: Set<Track.ID> = []
     @State private var anchor: Track.ID?
+    @State private var width: CGFloat = 0
     @FocusState private var focused: Bool
 
     var body: some View {
+        let layout = SongLayout(columns, width: width)
         LazyVStack(alignment: .leading, spacing: 0) {
-            SongHeader(columns: columns, sort: sort)
+            SongHeader(layout: layout, sort: sort)
             ForEach(tracks) { track in
                 SongRow(
                     track: track,
-                    columns: columns,
+                    layout: layout,
                     striped: track.position % 2 == 1,
                     selected: selection.contains(track.id),
                     playing: model.playingUri == track.uri,
@@ -95,6 +97,7 @@ struct SongList: View {
                 }
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .focusable()
         .focusEffectDisabled()
         .focused($focused)
@@ -181,20 +184,67 @@ private enum Widths {
     static let added: CGFloat = 110
     static let addedBy: CGFloat = 110
     static let heart: CGFloat = 24
+    static let spacing: CGFloat = 12
+    static let inset: CGFloat = 10
+    /// The least a title keeps before a column makes way for it.
+    static let title: CGFloat = 200
+    static let album: CGFloat = 120
+    /// The album's share of the width the title and album split.
+    static let albumShare: CGFloat = 0.4
+}
+
+/// The columns a list has room for, and the album column's width. As in
+/// Music, a narrow list drops the dates first and the album last, so the
+/// title always has room to be read.
+struct SongLayout: Equatable {
+    var columns: SongColumns
+    var album: CGFloat = 0
+
+    init(_ wanted: SongColumns, width: CGFloat) {
+        guard width > 0 else {
+            columns = wanted
+            album = Widths.album
+            return
+        }
+        var columns = wanted
+        for column in [SongColumns.addedBy, .date, .added, .album] {
+            let album = columns.contains(.album) ? Widths.album + Widths.spacing : 0
+            if Self.flexible(columns, width) >= Widths.title + album {
+                break
+            }
+            columns.remove(column)
+        }
+        self.columns = columns
+        if columns.contains(.album) {
+            let shared = Self.flexible(columns, width) - Widths.spacing
+            album = max(Widths.album, (shared * Widths.albumShare).rounded())
+        }
+    }
+
+    /// The width left for the title and album after the fixed columns.
+    private static func flexible(_ columns: SongColumns, _ width: CGFloat) -> CGFloat {
+        var fixed = Widths.inset * 2 + Widths.heart * 2 + Widths.spacing + Widths.time + Widths.spacing
+        if columns.contains(.number) { fixed += Widths.number + Widths.spacing }
+        if columns.contains(.addedBy) { fixed += Widths.addedBy + Widths.spacing }
+        if columns.contains(.added) { fixed += Widths.added + Widths.spacing }
+        if columns.contains(.date) { fixed += Widths.added + Widths.spacing }
+        return width - fixed - Widths.spacing
+    }
 }
 
 struct SongHeader: View {
-    var columns: SongColumns
+    var layout: SongLayout
     var sort: Binding<SongSort?>?
 
     var body: some View {
-        HStack(spacing: 12) {
+        let columns = layout.columns
+        HStack(spacing: Widths.spacing) {
             if columns.contains(.number) {
                 heading("#", nil).frame(width: Widths.number)
             }
             heading("Title", .title).frame(maxWidth: .infinity, alignment: .leading)
             if columns.contains(.album) {
-                heading("Album", .album).frame(maxWidth: .infinity, alignment: .leading)
+                heading("Album", .album).frame(width: layout.album, alignment: .leading)
             }
             if columns.contains(.addedBy) {
                 Text("Added By").frame(width: Widths.addedBy, alignment: .leading)
@@ -205,12 +255,12 @@ struct SongHeader: View {
             if columns.contains(.date) {
                 Text("Date").frame(width: Widths.added, alignment: .leading)
             }
-            Color.clear.frame(width: Widths.heart * 2 + 12)
+            Color.clear.frame(width: Widths.heart * 2 + Widths.spacing)
             heading("Time", .duration).frame(width: Widths.time, alignment: .trailing)
         }
         .font(.caption.weight(.semibold))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, Widths.inset)
         .padding(.vertical, 6)
         .overlay(alignment: .bottom) { Divider() }
         .padding(.bottom, 4)
@@ -258,7 +308,7 @@ struct SongHeader: View {
 struct SongRow: View, Equatable {
     @Environment(AppModel.self) private var model
     var track: Track
-    var columns: SongColumns
+    var layout: SongLayout
     var striped: Bool
     var selected: Bool
     var playing: Bool
@@ -272,7 +322,7 @@ struct SongRow: View, Equatable {
     private var isLiked: Bool { liked }
 
     nonisolated static func == (a: SongRow, b: SongRow) -> Bool {
-        a.track == b.track && a.columns == b.columns && a.striped == b.striped
+        a.track == b.track && a.layout == b.layout && a.striped == b.striped
             && a.selected == b.selected && a.playing == b.playing && a.paused == b.paused
             && a.liked == b.liked && a.source == b.source
     }
@@ -281,8 +331,10 @@ struct SongRow: View, Equatable {
         selected ? AnyShapeStyle(.white.opacity(0.85)) : AnyShapeStyle(.secondary)
     }
 
+    private var columns: SongColumns { layout.columns }
+
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Widths.spacing) {
             if columns.contains(.number) {
                 number.frame(width: Widths.number)
             }
@@ -315,7 +367,7 @@ struct SongRow: View, Equatable {
                 }
                 .buttonStyle(.link)
                 .foregroundStyle(secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(width: layout.album, alignment: .leading)
             }
             if columns.contains(.addedBy) {
                 Text(track.addedBy ?? "")
@@ -367,7 +419,7 @@ struct SongRow: View, Equatable {
         }
         .foregroundStyle(selected ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
         .opacity(track.playable == false ? 0.45 : 1)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, Widths.inset)
         .padding(.vertical, columns.contains(.cover) ? 5 : 8)
         .background {
             RoundedRectangle(cornerRadius: 6, style: .continuous)

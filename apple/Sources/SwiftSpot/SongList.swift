@@ -407,24 +407,44 @@ struct ArtistLinks: View {
     var style: AnyShapeStyle
 
     var body: some View {
-        HStack(spacing: 0) {
-            if track.isEpisode {
-                Button(track.subtitle ?? "") {
-                    if let show = track.showId { model.open(.show(show)) }
-                }
-            } else {
-                ForEach(Array(track.artists.enumerated()), id: \.offset) { index, artist in
-                    if index > 0 { Text(", ") }
-                    Button(artist.name) {
-                        if let id = artist.id { model.open(.artist(id)) }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) {
+                if track.isEpisode {
+                    Button(track.subtitle ?? "") {
+                        if let show = track.showId { model.open(.show(show)) }
+                    }
+                } else {
+                    ForEach(Array(track.artists.enumerated()), id: \.offset) { index, artist in
+                        if index > 0 { Text(", ") }
+                        Button(artist.name) {
+                            if let id = artist.id { model.open(.artist(id)) }
+                        }
                     }
                 }
             }
+            .buttonStyle(.link)
+            .fixedSize()
+            Button(action: openFirst) {
+                Text(names).lineLimit(1).truncationMode(.tail)
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.link)
         .font(.callout)
         .foregroundStyle(style)
-        .lineLimit(1)
+    }
+
+    private var names: String {
+        track.isEpisode
+            ? track.subtitle ?? ""
+            : track.artists.map(\.name).joined(separator: ", ")
+    }
+
+    private func openFirst() {
+        if track.isEpisode {
+            if let show = track.showId { model.open(.show(show)) }
+        } else if let id = track.artists.first?.id {
+            model.open(.artist(id))
+        }
     }
 }
 

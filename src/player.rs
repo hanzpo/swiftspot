@@ -383,7 +383,11 @@ pub struct Engine {
     /// The player came from a dropped session and still plays what that
     /// session left it, until something is loaded through this one.
     carrying: std::sync::atomic::AtomicBool,
+    /// Jam updates pushed to this session, until the backend follows them.
+    jam_updates: Mutex<Option<JamUpdates>>,
 }
+
+pub type JamUpdates = librespot_core::dealer::manager::BoxedStreamResult<String>;
 
 impl Engine {
     pub(crate) fn credentials(&self) -> Option<Credentials> {
@@ -407,6 +411,18 @@ impl Engine {
             ..SessionConfig::default()
         };
         let session = Session::new(session_config, Some(cache));
+        // Spirc launches the dealer on its own task, and while it connects
+        // the dealer takes no listeners, so subscribe before it starts.
+        let jam_updates = session
+            .dealer()
+            .listen_for("social-connect/v2/session_update", |message| {
+                Ok(match message.payload {
+                    librespot_core::dealer::protocol::PayloadValue::Json(json) => json,
+                    _ => String::new(),
+                })
+            })
+            .map_err(|error| log::warn!("couldn't follow Jam updates: {error}"))
+            .ok();
         let carrying = kept.is_some();
         let (player, mixer, state, audio) = match kept {
             Some(kept) => (kept.player, kept.mixer, kept.state, kept.audio),
@@ -482,7 +498,17 @@ impl Engine {
             closing,
             audio,
             carrying: std::sync::atomic::AtomicBool::new(carrying),
+            jam_updates: Mutex::new(jam_updates),
         })
+    }
+
+    /// The Jam updates this session receives, for the one caller that
+    /// follows them.
+    pub fn take_jam_updates(&self) -> Option<JamUpdates> {
+        self.jam_updates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// A new player, with the mixer, output and state it plays through.

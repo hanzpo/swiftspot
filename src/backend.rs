@@ -3999,32 +3999,20 @@ impl Worker {
         self.jam_watch += 1;
         let watch = self.jam_watch;
         let commands = self.commands.clone();
-        match engine
-            .session()
-            .dealer()
-            .listen_for("social-connect/v2/session_update", |message| {
-                Ok(match message.payload {
-                    librespot_core::dealer::protocol::PayloadValue::Json(json) => json,
-                    _ => String::new(),
-                })
-            }) {
-            Ok(mut updates) => {
-                let commands = commands.clone();
-                tokio::spawn(async move {
-                    use futures_util::StreamExt as _;
-                    while let Some(update) = updates.next().await {
-                        let Some(update) = update.ok().as_deref().and_then(crate::jam::update)
-                        else {
-                            continue;
-                        };
-                        let outcome = JamOutcome::Pushed(update);
-                        if commands.send(Command::JamDone { watch, outcome }).is_err() {
-                            break;
-                        }
+        if let Some(mut updates) = engine.take_jam_updates() {
+            let commands = commands.clone();
+            tokio::spawn(async move {
+                use futures_util::StreamExt as _;
+                while let Some(update) = updates.next().await {
+                    let Some(update) = update.ok().as_deref().and_then(crate::jam::update) else {
+                        continue;
+                    };
+                    let outcome = JamOutcome::Pushed(update);
+                    if commands.send(Command::JamDone { watch, outcome }).is_err() {
+                        break;
                     }
-                });
-            }
-            Err(error) => log::warn!("couldn't follow Jam updates: {error}"),
+                }
+            });
         }
         tokio::spawn(async move {
             match crate::jam::current(engine.session()).await {
